@@ -1,4 +1,4 @@
-# preHedge
+# Pre-Hedge
 
 > Prediction-market-based insurance risk hedging — helping insurers cover difficult, non-standard, and event-based cases they would normally reject.
 
