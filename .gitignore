@@ -1,0 +1,19 @@
+# dependencies
+node_modules/
+pnpm-workspace.yaml
+
+# Next.js
+.next/
+out/
+
+# TypeScript cache
+*.tsbuildinfo
+
+# env and local files
+.env
+.env.*
+!.env.example
+.DS_Store
+
+# local reference/scratch assets
+reference page.png

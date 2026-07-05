@@ -1,0 +1,388 @@
+"use client";
+import { Case, Chokepoint, Factor } from "@/app/lib/cases";
+import { useLang, useT } from "@/app/lib/i18n";
+import dynamic from "next/dynamic";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { GlobeMethods } from "react-globe.gl";
+import * as THREE from "three";
+
+const GlobeComp = dynamic(() => import("react-globe.gl"), { ssr: false });
+
+type RingData = { lat: number; lng: number; color: string; maxRadius: number; propagationSpeed: number; repeatPeriod: number };
+
+type PointData = { lat: number; lng: number; color: string; radius: number; altitude: number };
+
+type HtmlData =
+  | { kind: "chokepoint"; lat: number; lng: number; chokepoint: Chokepoint; live: number }
+  | { kind: "factor"; lat: number; lng: number; factor: Factor };
+
+const FACTOR_COLOR: Record<Factor["category"], string> = {
+  weather: "#53f6b0",
+  price: "#39d9ff",
+  policy: "#b46cff",
+  macro: "#ff5fd7",
+};
+
+const FACTOR_ICON: Record<Factor["category"], string> = {
+  weather: "🌀",
+  price: "Ξ",
+  policy: "⚖",
+  macro: "📉",
+};
+
+const FACTOR_LABEL_EN: Record<Factor["category"], string> = {
+  weather: "WEATHER",
+  price: "PRICE",
+  policy: "POLICY",
+  macro: "MACRO",
+};
+
+const FACTOR_LABEL_ZH: Record<Factor["category"], string> = {
+  weather: "天气",
+  price: "价格",
+  policy: "政策",
+  macro: "宏观",
+};
+
+function severityColor(s: Chokepoint["severity"]): string {
+  switch (s) {
+    case "critical": return "#ff5f7a";
+    case "high": return "#ffcc66";
+    case "med": return "#7c5cff";
+    default: return "#53f6b0";
+  }
+}
+
+/** Blend mint → violet → pink-red based on probability 0..1. Used for the legend gradient. */
+function probColor(p: number): string {
+  if (p <= 0.5) {
+    const t = p / 0.5;
+    const r = Math.round(0x53 + (0x7c - 0x53) * t);
+    const g = Math.round(0xf6 - (0xf6 - 0x5c) * t);
+    const b = Math.round(0xb0 + (0xff - 0xb0) * t);
+    return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+  }
+  const t = (p - 0.5) / 0.5;
+  const r = Math.round(0x7c + (0xff - 0x7c) * t);
+  const g = Math.round(0x5c + (0x5f - 0x5c) * t);
+  const b = Math.round(0xff - (0xff - 0x7a) * t);
+  return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+}
+
+function buildHtml(d: HtmlData, lang: "zh" | "en"): HTMLElement {
+  const el = document.createElement("div");
+  el.className = "globe-marker";
+
+  if (d.kind === "factor") {
+    const f = d.factor;
+    const color = FACTOR_COLOR[f.category];
+    const icon = FACTOR_ICON[f.category];
+    const catLabel = lang === "en" ? FACTOR_LABEL_EN[f.category] : FACTOR_LABEL_ZH[f.category];
+    const label = lang === "en" ? f.labelEn ?? f.labelZh : f.labelZh;
+    const question = lang === "en" ? f.marketQuestionEn ?? f.marketQuestionZh : f.marketQuestionZh;
+    const geo = f.geoLabel ?? "";
+    const pct = (f.probability * 100).toFixed(1);
+    const liveLabel = lang === "en" ? "● LIVE" : "● 实时";
+
+    el.innerHTML = `
+      <div style="display:flex;flex-direction:column;align-items:center;pointer-events:none;font-family:var(--font-geist-mono),ui-monospace,Menlo,monospace;">
+        <div style="width:1px;height:32px;background:linear-gradient(to bottom, ${color}, transparent);"></div>
+        <div style="min-width:140px;padding:5px 7px;background:rgba(10,16,42,0.92);border:1px solid ${color}cc;box-shadow:0 0 14px ${color}44;color:#f4f7ff;">
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:9px;letter-spacing:0.15em;color:#6f7da8;">
+            <span style="color:${color};">${icon} ${catLabel}</span>
+            <span style="color:#6f7da8;">${geo}</span>
+          </div>
+          <div style="font-size:10px;color:#f4f7ff;margin-top:1px;">${label}</div>
+          <div style="display:flex;align-items:baseline;gap:6px;margin-top:3px;">
+            <span style="font-size:15px;font-weight:600;color:${color};font-variant-numeric:tabular-nums;">${pct}%</span>
+            <span style="font-size:8px;color:#6f7da8;">Polymarket</span>
+          </div>
+          <div style="font-size:8px;color:#6f7da8;margin-top:2px;line-height:1.3;">${question}</div>
+          <div style="font-size:8px;color:#53f6b0;margin-top:3px;border-top:1px solid rgba(116,145,255,0.24);padding-top:2px;">${liveLabel}</div>
+        </div>
+      </div>
+    `;
+    return el;
+  }
+
+  const pct = (d.live * 100).toFixed(1);
+  const sev = severityColor(d.chokepoint.severity);
+  const sevLabel =
+    lang === "en"
+      ? d.chokepoint.severity.toUpperCase()
+      : d.chokepoint.severity === "critical"
+      ? "极高"
+      : d.chokepoint.severity === "high"
+      ? "高"
+      : d.chokepoint.severity === "med"
+      ? "中"
+      : "低";
+  const riskLabel = lang === "en" ? "RISK" : "风险";
+  const name = lang === "en" ? d.chokepoint.name : d.chokepoint.nameZh;
+  const question = lang === "en" ? d.chokepoint.marketQuestion : d.chokepoint.marketQuestionZh;
+  const liveLabel = lang === "en" ? "● LIVE" : "● 实时";
+  const mktLabel = lang === "en" ? "MKT · 24h" : "市场 · 24h";
+  el.innerHTML = `
+    <div style="display:flex;flex-direction:column;align-items:center;pointer-events:none;font-family:var(--font-geist-mono),ui-monospace,Menlo,monospace;">
+      <div style="width:1px;height:46px;background:linear-gradient(to bottom, ${sev}, transparent);"></div>
+      <div style="min-width:160px;padding:6px 8px;background:rgba(10,16,42,0.94);border:1px solid ${sev};box-shadow:0 0 16px ${sev}44;color:#f4f7ff;">
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:9px;letter-spacing:0.15em;color:#6f7da8;">
+          <span>${d.chokepoint.id}</span>
+          <span style="color:${sev};">${riskLabel} ${sevLabel}</span>
+        </div>
+        <div style="font-size:11px;color:#f4f7ff;margin-top:1px;">${name}</div>
+        <div style="display:flex;align-items:baseline;gap:6px;margin-top:4px;">
+          <span style="font-size:18px;font-weight:600;color:#39d9ff;font-variant-numeric:tabular-nums;">${pct}%</span>
+          <span style="font-size:9px;color:#6f7da8;">${mktLabel}</span>
+        </div>
+        <div style="font-size:9px;color:#6f7da8;margin-top:2px;line-height:1.3;">${question}</div>
+        <div style="display:flex;justify-content:space-between;font-size:9px;color:#6f7da8;margin-top:4px;border-top:1px solid rgba(116,145,255,0.24);padding-top:3px;">
+          <span>${d.chokepoint.marketSource}</span>
+          <span style="color:#53f6b0;">${liveLabel}</span>
+        </div>
+      </div>
+    </div>
+  `;
+  return el;
+}
+
+/** Build a day/night shader material. */
+function buildDayNightMaterial(): THREE.ShaderMaterial {
+  const loader = new THREE.TextureLoader();
+  const dayTex = loader.load("//unpkg.com/three-globe/example/img/earth-blue-marble.jpg");
+  const nightTex = loader.load("//unpkg.com/three-globe/example/img/earth-night.jpg");
+
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      dayTex: { value: dayTex },
+      nightTex: { value: nightTex },
+      sunDir: { value: new THREE.Vector3(1, 0.1, 0) },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      varying vec3 vNormalW;
+      void main() {
+        vUv = uv;
+        vNormalW = normalize(mat3(modelMatrix) * normal);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform sampler2D dayTex;
+      uniform sampler2D nightTex;
+      uniform vec3 sunDir;
+      varying vec2 vUv;
+      varying vec3 vNormalW;
+      void main() {
+        vec3 n = normalize(vNormalW);
+        vec3 s = normalize(sunDir);
+        float cosSun = dot(n, s);
+        // Smooth day/night blend with soft terminator
+        float mixF = smoothstep(-0.25, 0.35, cosSun);
+        vec3 day = texture2D(dayTex, vUv).rgb;
+        vec3 night = texture2D(nightTex, vUv).rgb * 1.35;
+        vec3 col = mix(night, day, mixF);
+        // Cyan-violet terminator band
+        float term = 1.0 - clamp(abs(cosSun) * 3.0, 0.0, 1.0);
+        col += vec3(0.22, 0.85, 1.0) * term * 0.16;
+        // Slight violet cast on the day side so it fits the galaxy palette
+        col = mix(col, col * vec3(0.92, 0.95, 1.12), mixF * 0.32);
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+}
+
+export default function Globe({
+  case_,
+  chokepoints,
+  factors,
+  focus,
+  height = 560,
+}: {
+  case_: Case;
+  chokepoints: Chokepoint[];
+  factors?: Factor[];
+  focus?: { lat: number; lng: number; altitude?: number };
+  height?: number;
+}) {
+  const t = useT();
+  const { lang } = useLang();
+  const ref = useRef<GlobeMethods>(undefined);
+  const [live, setLive] = useState<Record<string, number>>(() =>
+    Object.fromEntries(chokepoints.map((c) => [c.id, c.probability])),
+  );
+  const [ready, setReady] = useState(false);
+  const [size, setSize] = useState({ w: 800, h: height });
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+
+  // Day/night shader material is built once on the client.
+  const globeMaterial = useMemo(() => (typeof window !== "undefined" ? buildDayNightMaterial() : undefined), []);
+
+  // Sun rotation animation — 1 full day ≈ 60 s real time (tunable).
+  useEffect(() => {
+    if (!globeMaterial) return;
+    let raf = 0;
+    const startTs = Date.now();
+    const loop = () => {
+      const t = (Date.now() - startTs) / 1000; // seconds
+      const angle = (t / 60) * Math.PI * 2; // 60s per "day"
+      const mat = globeMaterial as unknown as { uniforms: { sunDir: { value: THREE.Vector3 } } };
+      mat.uniforms.sunDir.value.set(Math.cos(angle), 0.2, Math.sin(angle));
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, [globeMaterial]);
+
+  useEffect(() => {
+    function measure() {
+      if (wrapRef.current) {
+        setSize({ w: wrapRef.current.clientWidth, h: height });
+      }
+    }
+    measure();
+    const ro = new ResizeObserver(measure);
+    if (wrapRef.current) ro.observe(wrapRef.current);
+    return () => ro.disconnect();
+  }, [height]);
+
+  // Hydrate local probs from props (live-refreshed upstream) then micro-wobble
+  useEffect(() => {
+    setLive((prev) => {
+      const next = { ...prev };
+      for (const c of chokepoints) next[c.id] = c.probability;
+      return next;
+    });
+  }, [chokepoints]);
+
+  useEffect(() => {
+    const t = setInterval(() => {
+      setLive((prev) => {
+        const next = { ...prev };
+        for (const c of chokepoints) {
+          const drift = (Math.random() - 0.5) * 0.010;
+          const base = prev[c.id] ?? c.probability;
+          next[c.id] = Math.max(0.005, Math.min(0.995, base + drift));
+        }
+        return next;
+      });
+    }, 1600);
+    return () => clearInterval(t);
+  }, [chokepoints]);
+
+  useEffect(() => {
+    if (ready && ref.current) {
+      const target = focus ?? { lat: 10, lng: 70, altitude: 2.3 };
+      ref.current.pointOfView({ lat: target.lat, lng: target.lng, altitude: target.altitude ?? 2.3 }, 1600);
+      const controls = ref.current.controls();
+      if (controls) {
+        controls.autoRotate = true;
+        controls.autoRotateSpeed = 0.2;
+        controls.enableZoom = true;
+      }
+    }
+  }, [ready, focus]);
+
+  const rings: RingData[] = chokepoints.map((c) => ({
+    lat: c.lat,
+    lng: c.lng,
+    color: severityColor(c.severity),
+    maxRadius: c.severity === "critical" ? 6 : c.severity === "high" ? 4.5 : 3.2,
+    propagationSpeed: 2.2,
+    repeatPeriod: c.severity === "critical" ? 900 : c.severity === "high" ? 1300 : 1900,
+  }));
+
+  const endpoints: PointData[] = [
+    { lat: case_.origin.lat, lng: case_.origin.lng, color: "#53f6b0", radius: 0.7, altitude: 0.018 },
+    { lat: case_.destination.lat, lng: case_.destination.lng, color: "#39d9ff", radius: 0.8, altitude: 0.022 },
+  ];
+
+  const factorsWithGeo = (factors ?? []).filter(
+    (f): f is Factor & { lat: number; lng: number } =>
+      typeof f.lat === "number" && typeof f.lng === "number",
+  );
+
+  const htmlData: HtmlData[] = [
+    ...chokepoints.map((c) => ({
+      kind: "chokepoint" as const,
+      lat: c.lat,
+      lng: c.lng,
+      chokepoint: c,
+      live: live[c.id] ?? c.probability,
+    })),
+    ...factorsWithGeo.map((f) => ({
+      kind: "factor" as const,
+      lat: f.lat,
+      lng: f.lng,
+      factor: f,
+    })),
+  ];
+
+  return (
+    <div ref={wrapRef} className="relative w-full" style={{ height }}>
+      <GlobeComp
+        ref={ref}
+        width={size.w}
+        height={size.h}
+        backgroundColor="rgba(5,7,10,0)"
+        globeMaterial={globeMaterial}
+        bumpImageUrl="//unpkg.com/three-globe/example/img/earth-topology.png"
+        showAtmosphere={true}
+        atmosphereColor="#39d9ff"
+        atmosphereAltitude={0.20}
+        showGraticules={true}
+
+        ringsData={rings}
+        ringLat={(d: unknown) => (d as RingData).lat}
+        ringLng={(d: unknown) => (d as RingData).lng}
+        ringColor={(d: unknown) => (t: number) => {
+          const col = (d as RingData).color;
+          const alpha = Math.round((1 - t) * 180).toString(16).padStart(2, "0");
+          return `${col}${alpha}`;
+        }}
+        ringMaxRadius={(d: unknown) => (d as RingData).maxRadius}
+        ringPropagationSpeed={(d: unknown) => (d as RingData).propagationSpeed}
+        ringRepeatPeriod={(d: unknown) => (d as RingData).repeatPeriod}
+
+        pointsData={endpoints}
+        pointLat={(d: unknown) => (d as PointData).lat}
+        pointLng={(d: unknown) => (d as PointData).lng}
+        pointColor={(d: unknown) => (d as PointData).color}
+        pointAltitude={(d: unknown) => (d as PointData).altitude}
+        pointRadius={(d: unknown) => (d as PointData).radius}
+
+        htmlElementsData={htmlData}
+        htmlLat={(d: unknown) => (d as HtmlData).lat}
+        htmlLng={(d: unknown) => (d as HtmlData).lng}
+        htmlAltitude={0.02}
+        htmlElement={(d: object) => buildHtml(d as HtmlData, lang)}
+
+        onGlobeReady={() => setReady(true)}
+      />
+
+      <div className="pointer-events-none absolute top-3 left-3 text-[10px] text-faint tracking-widest">
+        <div>{t("地球 · DAY/NIGHT · v2026.04", "GLOBE · DAY/NIGHT · v2026.04")}</div>
+        <div className="text-amber-dim">
+          {t("数据源 · AIS + POLYMARKET + PORTWATCH", "FEED · AIS + POLYMARKET + PORTWATCH")}
+        </div>
+      </div>
+      <div className="pointer-events-none absolute bottom-3 left-3 text-[10px] text-faint tracking-widest space-y-0.5">
+        <div className="flex items-center gap-1.5">
+          <span className="w-1.5 h-1.5 rounded-full" style={{ background: "#53f6b0" }} />
+          <span>{t("起点 · ORIGIN", "ORIGIN")}</span>
+          <span className="text-faint mx-1">·</span>
+          <span className="w-1.5 h-1.5 rounded-full" style={{ background: "#39d9ff" }} />
+          <span>{t("终点 · DESTINATION", "DESTINATION")}</span>
+        </div>
+        <div>{t("◉ 卡片 = 实时市场定价的风险事件", "◉ Cards = live, market-priced risk events")}</div>
+        <div className="mt-1 flex items-center gap-1">
+          <span className="w-2 h-1" style={{ background: probColor(0) }} />
+          <span className="w-2 h-1" style={{ background: probColor(0.5) }} />
+          <span className="w-2 h-1" style={{ background: probColor(1) }} />
+          <span className="text-faint ml-1">{t("低 → 高风险", "low → high risk")}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
